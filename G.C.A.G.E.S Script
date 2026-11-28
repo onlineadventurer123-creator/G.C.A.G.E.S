@@ -1,0 +1,1440 @@
+--[[
+	AUTOMATIC GLOBAL FUNCTION VULNERABILITY SCANNER (GUI)
+	Read-only, static. For use in an executor.
+
+	Scans accessible LocalScripts and ModuleScripts for global-function / global-state
+	patterns: missing `local`, _G/shared, getgenv/getfenv/setfenv, functions hung on tables.
+
+	Does NOT:
+	  - execute any script
+	  - require() any ModuleScript
+	  - modify any environment
+
+	Limitation: executors generally cannot read every client-visible script's Source
+	(empty string back = unreadable), and static matching cannot prove a global is
+	actually exploitable -- it narrows down where to look by hand.
+]]
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+
+local Player = Players.LocalPlayer
+
+--==================================================
+-- CONFIG (also editable live from the Settings tab)
+--==================================================
+
+local Config = {
+	ScanLocalScripts = true,
+	ScanModuleScripts = true,
+	UseDecompileFallback = true,   -- try decompile(instance) when .Source comes back empty
+
+	IgnoreContains = {
+		animat = true,  -- Animation / AnimationController / "Animations" folders
+		sound = true,
+		music = true,
+		vfx = true,
+		particle = true,
+		emote = true,
+	},
+
+	MaxSourceLength = 150000,   -- skip sources longer than this (huge decompiles = most lag)
+	IgnoreSeverity = { [1] = false, [2] = false, [3] = false },   -- [1]=LOW [2]=MED [3]=HIGH
+	ScanGC = false,             -- also enumerate the Lua garbage collector for loose functions
+	CollapseDuplicates = true,  -- one block per (script, finding type, name) with a count,
+	                            -- instead of one block per occurrence -- obfuscated/decompiled
+	                            -- scripts can repeat the same _G/global hit dozens of times
+}
+
+-- Speed presets: YieldInterval = seconds of work before a task.wait(); BatchCap = hard max
+-- instances processed per yield-interval regardless of how fast they go, so one burst of
+-- tiny scripts can't still hammer the frame. SAFE is the default to avoid crashing big games.
+local SPEED_PRESETS = {
+	{ Name = "SAFE",     YieldInterval = 1 / 30, BatchCap = 15 },
+	{ Name = "BALANCED", YieldInterval = 1 / 60, BatchCap = 40 },
+	{ Name = "FAST",     YieldInterval = 1 / 15, BatchCap = 100 },
+}
+local SpeedIndex = 1
+
+local SEV_NAME = { "LOW", "MED", "HIGH" }
+local SEV_COLOR = {
+	Color3.fromRGB(170, 170, 180),
+	Color3.fromRGB(240, 200, 90),
+	Color3.fromRGB(255, 110, 110),
+}
+
+-- What each severity actually means -- shown as a permanent legend in Settings and reused
+-- as tooltip text on the Ignore LOW/MED/HIGH toggles.
+local SEV_MEANING = {
+	"LOW -- stylistic or deprecated: naming checks (UserId/Name), deprecated wait/spawn/delay. "
+		.. "Rarely a security issue by itself, mostly cleanup.",
+	"MED -- suspicious but common: _G/shared use, getgenv/getfenv/setfenv references, functions "
+		.. "hung on an undeclared table. Often intentional, but worth a manual look.",
+	"HIGH -- strong signal: a function or variable declared without `local`, so it leaks into "
+		.. "the global namespace where any other script (or an injected one) can read, call, or "
+		.. "overwrite it. The most direct kind of global-function vulnerability this scans for.",
+}
+
+local ACCENT = Color3.fromRGB(90, 160, 230)
+
+local Scanning = false
+local StopRequested = false
+
+--==================================================
+-- GUI SHELL
+--==================================================
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "GlobalFunctionVulnScanner"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.DisplayOrder = 999
+
+local parented = pcall(function()
+	ScreenGui.Parent = CoreGui
+end)
+if not parented or not ScreenGui.Parent then
+	if Player then
+		ScreenGui.Parent = Player:WaitForChild("PlayerGui")
+	end
+end
+
+--==================================================
+-- TOOLTIPS
+-- A single floating tooltip that follows the cursor. AttachTooltip(obj, text) wires any
+-- GuiButton/TextBox up to it -- MouseEnter shows it, MouseMoved tracks the cursor, MouseLeave
+-- hides it.
+--==================================================
+
+local Tooltip = Instance.new("Frame")
+Tooltip.Name = "Tooltip"
+Tooltip.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+Tooltip.BorderSizePixel = 0
+Tooltip.Visible = false
+Tooltip.ZIndex = 1000
+Tooltip.AutomaticSize = Enum.AutomaticSize.XY
+Tooltip.Parent = ScreenGui
+
+local TooltipCorner = Instance.new("UICorner")
+TooltipCorner.CornerRadius = UDim.new(0, 6)
+TooltipCorner.Parent = Tooltip
+
+local TooltipStroke = Instance.new("UIStroke")
+TooltipStroke.Color = Color3.fromRGB(90, 160, 230)
+TooltipStroke.Thickness = 1
+TooltipStroke.Transparency = 0.3
+TooltipStroke.Parent = Tooltip
+
+local TooltipPadding = Instance.new("UIPadding")
+TooltipPadding.PaddingLeft = UDim.new(0, 8)
+TooltipPadding.PaddingRight = UDim.new(0, 8)
+TooltipPadding.PaddingTop = UDim.new(0, 6)
+TooltipPadding.PaddingBottom = UDim.new(0, 6)
+TooltipPadding.Parent = Tooltip
+
+local TooltipText = Instance.new("TextLabel")
+TooltipText.BackgroundTransparency = 1
+TooltipText.TextColor3 = Color3.fromRGB(230, 230, 235)
+TooltipText.TextSize = 12
+TooltipText.Font = Enum.Font.Gotham
+TooltipText.TextWrapped = true
+TooltipText.Size = UDim2.new(0, 230, 0, 0)
+TooltipText.AutomaticSize = Enum.AutomaticSize.Y
+TooltipText.TextXAlignment = Enum.TextXAlignment.Left
+TooltipText.ZIndex = 1001
+TooltipText.Text = ""
+TooltipText.Parent = Tooltip
+
+local function AttachTooltip(obj, text)
+	obj.MouseEnter:Connect(function()
+		TooltipText.Text = text
+		Tooltip.Visible = true
+	end)
+
+	obj.MouseMoved:Connect(function(x, y)
+		Tooltip.Position = UDim2.new(0, x + 18, 0, y + 18)
+	end)
+
+	obj.MouseLeave:Connect(function()
+		Tooltip.Visible = false
+	end)
+end
+
+-- Brightens a button's background on hover so the UI reads as interactive, without touching
+-- any color that already changes meaning (e.g. the ON/OFF state labels).
+local function AddHoverGlow(button)
+	local base = button.BackgroundColor3
+	local hover = Color3.new(
+		math.min(1, base.R + 0.08),
+		math.min(1, base.G + 0.08),
+		math.min(1, base.B + 0.08)
+	)
+
+	button.MouseEnter:Connect(function()
+		button.BackgroundColor3 = hover
+	end)
+	button.MouseLeave:Connect(function()
+		button.BackgroundColor3 = base
+	end)
+end
+
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 480, 0, 400)
+Main.Position = UDim2.new(0.5, -240, 0.5, -200)
+Main.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 8)
+MainCorner.Parent = Main
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = ACCENT
+MainStroke.Thickness = 1
+MainStroke.Transparency = 0.55
+MainStroke.Parent = Main
+
+local TitleBar = Instance.new("Frame")
+TitleBar.Name = "TitleBar"
+TitleBar.Size = UDim2.new(1, 0, 0, 36)
+TitleBar.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = Main
+
+local TitleBarCorner = Instance.new("UICorner")
+TitleBarCorner.CornerRadius = UDim.new(0, 8)
+TitleBarCorner.Parent = TitleBar
+
+-- square off the bottom corners of the title bar so it reads as a header strip, not a pill
+local TitleBarMask = Instance.new("Frame")
+TitleBarMask.BackgroundColor3 = TitleBar.BackgroundColor3
+TitleBarMask.BorderSizePixel = 0
+TitleBarMask.Size = UDim2.new(1, 0, 0, 10)
+TitleBarMask.Position = UDim2.new(0, 0, 1, -10)
+TitleBarMask.ZIndex = TitleBar.ZIndex
+TitleBarMask.Parent = TitleBar
+
+local TitleBarGradient = Instance.new("UIGradient")
+TitleBarGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 44, 56)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 28, 36)),
+})
+TitleBarGradient.Rotation = 90
+TitleBarGradient.Parent = TitleBar
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -45, 1, 0)
+Title.Position = UDim2.new(0, 12, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "Global Function Vuln Scanner"
+Title.TextColor3 = Color3.new(1, 1, 1)
+Title.TextSize = 16
+Title.Font = Enum.Font.GothamBold
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TitleBar
+
+local CloseButton = Instance.new("TextButton")
+CloseButton.Name = "CloseButton"
+CloseButton.Size = UDim2.new(0, 28, 0, 28)
+CloseButton.Position = UDim2.new(1, -34, 0, 4)
+CloseButton.BackgroundColor3 = Color3.fromRGB(60, 35, 35)
+CloseButton.TextColor3 = Color3.new(1, 1, 1)
+CloseButton.Text = "X"
+CloseButton.TextSize = 14
+CloseButton.Font = Enum.Font.GothamBold
+CloseButton.BorderSizePixel = 0
+CloseButton.Parent = TitleBar
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 6)
+CloseCorner.Parent = CloseButton
+
+AddHoverGlow(CloseButton)
+AttachTooltip(CloseButton, "Close and destroy this window. Stops any scan in progress -- it will not be resumable.")
+
+CloseButton.MouseButton1Click:Connect(function()
+	StopRequested = true
+	ScreenGui:Destroy()
+end)
+
+-- drag by title bar
+do
+	local dragging, dragStart, startPos = false, nil, nil
+
+	TitleBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = Main.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			Main.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- tab buttons
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -20, 0, 28)
+TabBar.Position = UDim2.new(0, 10, 0, 36)
+TabBar.BackgroundTransparency = 1
+TabBar.Parent = Main
+
+local function MakeTabButton(text, pos)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(0, 110, 1, 0)
+	b.Position = pos
+	b.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Text = text
+	b.TextSize = 12
+	b.Font = Enum.Font.GothamBold
+	b.BorderSizePixel = 0
+	b.Parent = TabBar
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = b
+	return b
+end
+
+local ScanTabButton = MakeTabButton("SCAN", UDim2.new(0, 0, 0, 0))
+local SettingsTabButton = MakeTabButton("SETTINGS", UDim2.new(0, 115, 0, 0))
+
+AttachTooltip(ScanTabButton, "Run the scan and view results.")
+AttachTooltip(SettingsTabButton, "Configure what gets scanned, what gets ignored, and how fast it runs.")
+
+local function SetTabHighlight(active)
+	ScanTabButton.BackgroundColor3 = active == "scan" and Color3.fromRGB(55, 55, 68) or Color3.fromRGB(40, 40, 48)
+	SettingsTabButton.BackgroundColor3 = active == "settings" and Color3.fromRGB(55, 55, 68) or Color3.fromRGB(40, 40, 48)
+end
+
+--==================================================
+-- SCAN TAB
+--==================================================
+
+local ScanTab = Instance.new("Frame")
+ScanTab.Size = UDim2.new(1, -20, 1, -74)
+ScanTab.Position = UDim2.new(0, 10, 0, 70)
+ScanTab.BackgroundTransparency = 1
+ScanTab.Parent = Main
+
+local function CreateButton(parent, name, text, position, size)
+	local Button = Instance.new("TextButton")
+	Button.Name = name
+	Button.Text = text
+	Button.Position = position
+	Button.Size = size
+	Button.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+	Button.TextColor3 = Color3.new(1, 1, 1)
+	Button.TextSize = 12
+	Button.Font = Enum.Font.Gotham
+	Button.BorderSizePixel = 0
+	Button.Parent = parent
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = Button
+	return Button
+end
+
+local ScanButton = CreateButton(ScanTab, "ScanButton", "SCAN", UDim2.new(0, 0, 0, 0), UDim2.new(0, 95, 0, 28))
+local StopButton = CreateButton(ScanTab, "StopButton", "PAUSE", UDim2.new(0, 100, 0, 0), UDim2.new(0, 95, 0, 28))
+local ResumeButton = CreateButton(ScanTab, "ResumeButton", "RESUME", UDim2.new(0, 200, 0, 0), UDim2.new(0, 95, 0, 28))
+local ClearButton = CreateButton(ScanTab, "ClearButton", "CLEAR", UDim2.new(0, 300, 0, 0), UDim2.new(0, 95, 0, 28))
+ResumeButton.AutoButtonColor = false
+ResumeButton.BackgroundColor3 = Color3.fromRGB(35, 35, 40)
+ResumeButton.TextColor3 = Color3.fromRGB(110, 110, 115)
+
+ScanButton.BackgroundColor3 = Color3.fromRGB(45, 95, 70)
+AddHoverGlow(ScanButton)
+AddHoverGlow(StopButton)
+AddHoverGlow(ClearButton)
+
+AttachTooltip(ScanButton, "Start a fresh scan: finds every matching script first, then scans each one for global-function vulnerabilities.")
+AttachTooltip(StopButton, "Pause the running scan. Progress is kept -- press RESUME to continue from where it stopped.")
+AttachTooltip(ResumeButton, "Continue a paused scan from where it left off. Disabled until a scan has been paused.")
+AttachTooltip(ClearButton, "Clear the results panel and forget any paused scan.")
+
+local SpeedButton = CreateButton(ScanTab, "SpeedButton", "Speed: SAFE", UDim2.new(0, 0, 0, 34), UDim2.new(0, 110, 0, 26))
+local ExportButton = CreateButton(ScanTab, "ExportButton", "EXPORT", UDim2.new(0, 115, 0, 34), UDim2.new(0, 90, 0, 26))
+local CopyButton = CreateButton(ScanTab, "CopyButton", "COPY", UDim2.new(0, 210, 0, 34), UDim2.new(0, 90, 0, 26))
+
+AddHoverGlow(SpeedButton)
+AddHoverGlow(ExportButton)
+AddHoverGlow(CopyButton)
+
+AttachTooltip(SpeedButton, "Cycle SAFE / BALANCED / FAST. Controls how much work runs per frame before yielding -- SAFE is gentlest on large games, FAST finishes quicker but risks stutter.")
+AttachTooltip(ExportButton, "Write all results to a .txt file via writefile() (if your executor supports it).")
+AttachTooltip(CopyButton, "Copy all results to the clipboard via setclipboard() (if your executor supports it).")
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Name = "SearchBox"
+SearchBox.Position = UDim2.new(0, 305, 0, 34)
+SearchBox.Size = UDim2.new(1, -305, 0, 26)
+SearchBox.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+SearchBox.TextColor3 = Color3.new(1, 1, 1)
+SearchBox.PlaceholderText = "filter results..."
+SearchBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 128)
+SearchBox.Text = ""
+SearchBox.ClearTextOnFocus = false
+SearchBox.TextSize = 12
+SearchBox.Font = Enum.Font.Gotham
+SearchBox.BorderSizePixel = 0
+SearchBox.Parent = ScanTab
+local SearchCorner = Instance.new("UICorner")
+SearchCorner.CornerRadius = UDim.new(0, 5)
+SearchCorner.Parent = SearchBox
+
+AttachTooltip(SearchBox, "Filter the results list by any text it contains -- script name, finding type, severity, location. Clear to show everything again.")
+
+local Status = Instance.new("TextLabel")
+Status.Size = UDim2.new(1, 0, 0, 20)
+Status.Position = UDim2.new(0, 0, 0, 66)
+Status.BackgroundTransparency = 1
+Status.Text = "Ready to scan"
+Status.TextColor3 = Color3.fromRGB(180, 180, 180)
+Status.TextSize = 12
+Status.Font = Enum.Font.Gotham
+Status.TextXAlignment = Enum.TextXAlignment.Left
+Status.Parent = ScanTab
+
+-- severity legend: a colored dot + label per level, always visible, with the full
+-- explanation on hover so you don't have to go to Settings to remember what MED means
+local LegendBar = Instance.new("Frame")
+LegendBar.Size = UDim2.new(1, 0, 0, 18)
+LegendBar.Position = UDim2.new(0, 0, 0, 90)
+LegendBar.BackgroundTransparency = 1
+LegendBar.Parent = ScanTab
+
+local legendX = 0
+for sev = 1, 3 do
+	local Dot = Instance.new("Frame")
+	Dot.Size = UDim2.new(0, 8, 0, 8)
+	Dot.Position = UDim2.new(0, legendX, 0.5, -4)
+	Dot.BackgroundColor3 = SEV_COLOR[sev]
+	Dot.BorderSizePixel = 0
+	Dot.Parent = LegendBar
+	local DotCorner = Instance.new("UICorner")
+	DotCorner.CornerRadius = UDim.new(1, 0)
+	DotCorner.Parent = Dot
+
+	local Label = Instance.new("TextLabel")
+	Label.Size = UDim2.new(0, 40, 1, 0)
+	Label.Position = UDim2.new(0, legendX + 14, 0, 0)
+	Label.BackgroundTransparency = 1
+	Label.Text = SEV_NAME[sev]
+	Label.TextColor3 = SEV_COLOR[sev]
+	Label.TextSize = 11
+	Label.Font = Enum.Font.GothamBold
+	Label.TextXAlignment = Enum.TextXAlignment.Left
+	Label.Parent = LegendBar
+
+	-- an invisible hit-box over the dot+label so the tooltip has one hoverable target
+	local Hit = Instance.new("TextButton")
+	Hit.Size = UDim2.new(0, 54, 1, 0)
+	Hit.Position = UDim2.new(0, legendX, 0, 0)
+	Hit.BackgroundTransparency = 1
+	Hit.Text = ""
+	Hit.Parent = LegendBar
+	AttachTooltip(Hit, SEV_MEANING[sev])
+
+	legendX += 64
+end
+
+local ResultFrame = Instance.new("ScrollingFrame")
+ResultFrame.Size = UDim2.new(1, 0, 1, -112)
+ResultFrame.Position = UDim2.new(0, 0, 0, 112)
+ResultFrame.BackgroundColor3 = Color3.fromRGB(17, 17, 22)
+ResultFrame.BorderSizePixel = 0
+ResultFrame.ScrollBarThickness = 5
+ResultFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+ResultFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ResultFrame.Parent = ScanTab
+
+local ResultLayout = Instance.new("UIListLayout")
+ResultLayout.Padding = UDim.new(0, 4)
+ResultLayout.Parent = ResultFrame
+
+--==================================================
+-- SETTINGS TAB
+--==================================================
+
+local SettingsTab = Instance.new("ScrollingFrame")
+SettingsTab.Size = UDim2.new(1, -20, 1, -74)
+SettingsTab.Position = UDim2.new(0, 10, 0, 70)
+SettingsTab.BackgroundTransparency = 1
+SettingsTab.ScrollBarThickness = 5
+SettingsTab.CanvasSize = UDim2.new(0, 0, 0, 0)
+SettingsTab.AutomaticCanvasSize = Enum.AutomaticSize.Y
+SettingsTab.Visible = false
+SettingsTab.Parent = Main
+
+local SettingsLayout = Instance.new("UIListLayout")
+SettingsLayout.Padding = UDim.new(0, 6)
+SettingsLayout.Parent = SettingsTab
+
+-- UIListLayout's default SortOrder (LayoutOrder) breaks ties by Name, not by creation order --
+-- and every row below is an unnamed TextButton/Frame, so without this they'd all tie at 0 and
+-- land in whatever order Name happens to sort them. This counter keeps everything in the order
+-- it's actually added to the Settings tab.
+local SettingsOrder = 0
+local function NextSettingsOrder()
+	SettingsOrder += 1
+	return SettingsOrder
+end
+
+local function SettingsHeader(text)
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.new(1, 0, 0, 20)
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextColor3 = Color3.fromRGB(150, 150, 160)
+	l.TextSize = 12
+	l.Font = Enum.Font.GothamBold
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.LayoutOrder = NextSettingsOrder()
+	l.Parent = SettingsTab
+	return l
+end
+
+local function SettingsToggle(label, initial, onChange, tooltip)
+	local Row = Instance.new("TextButton")
+	Row.Size = UDim2.new(1, 0, 0, 28)
+	Row.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	Row.Text = ""
+	Row.BorderSizePixel = 0
+	Row.AutoButtonColor = false
+	Row.LayoutOrder = NextSettingsOrder()
+	Row.Parent = SettingsTab
+
+	local rowBase = Row.BackgroundColor3
+	Row.MouseEnter:Connect(function()
+		Row.BackgroundColor3 = Color3.fromRGB(48, 48, 58)
+	end)
+	Row.MouseLeave:Connect(function()
+		Row.BackgroundColor3 = rowBase
+	end)
+	if tooltip then
+		AttachTooltip(Row, tooltip)
+	end
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = Row
+
+	local Text = Instance.new("TextLabel")
+	Text.Size = UDim2.new(1, -60, 1, 0)
+	Text.Position = UDim2.new(0, 10, 0, 0)
+	Text.BackgroundTransparency = 1
+	Text.Text = label
+	Text.TextColor3 = Color3.new(1, 1, 1)
+	Text.TextSize = 12
+	Text.Font = Enum.Font.Gotham
+	Text.TextXAlignment = Enum.TextXAlignment.Left
+	Text.Parent = Row
+
+	local State = Instance.new("TextLabel")
+	State.Size = UDim2.new(0, 45, 1, 0)
+	State.Position = UDim2.new(1, -50, 0, 0)
+	State.BackgroundTransparency = 1
+	State.TextSize = 12
+	State.Font = Enum.Font.GothamBold
+	State.Parent = Row
+
+	local value = initial
+	local function Refresh()
+		State.Text = value and "ON" or "OFF"
+		State.TextColor3 = value and Color3.fromRGB(120, 220, 140) or Color3.fromRGB(220, 120, 120)
+	end
+	Refresh()
+
+	Row.MouseButton1Click:Connect(function()
+		value = not value
+		Refresh()
+		onChange(value)
+	end)
+
+	return Row
+end
+
+local function SettingsCycle(label, options, initialIndex, onChange, tooltip)
+	local Row = Instance.new("TextButton")
+	Row.Size = UDim2.new(1, 0, 0, 28)
+	Row.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	Row.Text = ""
+	Row.BorderSizePixel = 0
+	Row.AutoButtonColor = false
+	Row.LayoutOrder = NextSettingsOrder()
+	Row.Parent = SettingsTab
+
+	local rowBase = Row.BackgroundColor3
+	Row.MouseEnter:Connect(function()
+		Row.BackgroundColor3 = Color3.fromRGB(48, 48, 58)
+	end)
+	Row.MouseLeave:Connect(function()
+		Row.BackgroundColor3 = rowBase
+	end)
+	if tooltip then
+		AttachTooltip(Row, tooltip)
+	end
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = Row
+
+	local Text = Instance.new("TextLabel")
+	Text.Size = UDim2.new(1, -100, 1, 0)
+	Text.Position = UDim2.new(0, 10, 0, 0)
+	Text.BackgroundTransparency = 1
+	Text.Text = label
+	Text.TextColor3 = Color3.new(1, 1, 1)
+	Text.TextSize = 12
+	Text.Font = Enum.Font.Gotham
+	Text.TextXAlignment = Enum.TextXAlignment.Left
+	Text.Parent = Row
+
+	local State = Instance.new("TextLabel")
+	State.Size = UDim2.new(0, 90, 1, 0)
+	State.Position = UDim2.new(1, -95, 0, 0)
+	State.BackgroundTransparency = 1
+	State.TextSize = 12
+	State.Font = Enum.Font.GothamBold
+	State.TextColor3 = Color3.fromRGB(120, 180, 240)
+	State.Parent = Row
+
+	local index = initialIndex
+	State.Text = options[index]
+
+	Row.MouseButton1Click:Connect(function()
+		index = index % #options + 1
+		State.Text = options[index]
+		onChange(index, options[index])
+	end)
+
+	return Row
+end
+
+SettingsHeader("SCRIPT TYPES")
+SettingsToggle("Scan LocalScripts", Config.ScanLocalScripts, function(v) Config.ScanLocalScripts = v end,
+	"LocalScripts run on the client -- the vast majority of scripts an executor can actually read.")
+SettingsToggle("Scan ModuleScripts", Config.ScanModuleScripts, function(v) Config.ScanModuleScripts = v end,
+	"Modules required by LocalScripts. Often hold the real logic, so worth scanning too.")
+SettingsToggle("Use decompile() fallback", Config.UseDecompileFallback, function(v) Config.UseDecompileFallback = v end,
+	"When a script's .Source comes back empty (normal for most client scripts), try decompile(instance) instead. Slower, executor-dependent.")
+
+SettingsHeader("IGNORE BY NAME / PATH")
+for term in pairs(Config.IgnoreContains) do
+	SettingsToggle("Ignore: " .. term, true, function(v) Config.IgnoreContains[term] = v or nil end,
+		"Skip any script whose name or path contains \"" .. term .. "\" (case-insensitive). Skipped before reading Source, so it also skips the decompile() cost.")
+end
+
+SettingsHeader("FINDINGS")
+
+-- permanent severity legend -- same text as the Scan tab's dot legend, just without needing
+-- a hover to see it at all
+for sev = 1, 3 do
+	local LegendRow = Instance.new("Frame")
+	LegendRow.Size = UDim2.new(1, 0, 0, 0)
+	LegendRow.AutomaticSize = Enum.AutomaticSize.Y
+	LegendRow.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+	LegendRow.BorderSizePixel = 0
+	LegendRow.LayoutOrder = NextSettingsOrder()
+	LegendRow.Parent = SettingsTab
+
+	local LegendCorner = Instance.new("UICorner")
+	LegendCorner.CornerRadius = UDim.new(0, 5)
+	LegendCorner.Parent = LegendRow
+
+	local LegendPadding = Instance.new("UIPadding")
+	LegendPadding.PaddingLeft = UDim.new(0, 10)
+	LegendPadding.PaddingRight = UDim.new(0, 10)
+	LegendPadding.PaddingTop = UDim.new(0, 6)
+	LegendPadding.PaddingBottom = UDim.new(0, 6)
+	LegendPadding.Parent = LegendRow
+
+	local LegendText = Instance.new("TextLabel")
+	LegendText.Size = UDim2.new(1, 0, 0, 0)
+	LegendText.AutomaticSize = Enum.AutomaticSize.Y
+	LegendText.BackgroundTransparency = 1
+	LegendText.Text = SEV_MEANING[sev]
+	LegendText.TextColor3 = SEV_COLOR[sev]
+	LegendText.TextSize = 11
+	LegendText.Font = Enum.Font.Gotham
+	LegendText.TextWrapped = true
+	LegendText.TextXAlignment = Enum.TextXAlignment.Left
+	LegendText.Parent = LegendRow
+end
+
+SettingsToggle("Ignore LOW findings", false, function(v) Config.IgnoreSeverity[1] = v end, SEV_MEANING[1])
+SettingsToggle("Ignore MED findings", false, function(v) Config.IgnoreSeverity[2] = v end, SEV_MEANING[2])
+SettingsToggle("Ignore HIGH findings", false, function(v) Config.IgnoreSeverity[3] = v end, SEV_MEANING[3])
+SettingsToggle("Scan garbage collection (getgc)", false, function(v) Config.ScanGC = v end,
+	"After the script scan, enumerate every live function via getgc(true) -- catches hooks and injected closures that aren't reachable by walking the instance tree. Executor-only, and can be large.")
+SettingsToggle("Collapse duplicates per script", true, function(v) Config.CollapseDuplicates = v end,
+	"Group repeats of the same finding in one script into a single block with an occurrence count, instead of one block per line. Obfuscated/decompiled scripts can repeat the same hit dozens of times.")
+
+SettingsHeader("PERFORMANCE")
+SettingsCycle("Speed preset", { "SAFE", "BALANCED", "FAST" }, SpeedIndex, function(i)
+	SpeedIndex = i
+	SpeedButton.Text = "Speed: " .. SPEED_PRESETS[i].Name
+end, "How much work runs between yields. SAFE is gentlest on huge games; FAST finishes sooner but risks visible stutter.")
+
+local MaxLenRow = SettingsCycle(
+	"Max source length",
+	{ "50,000", "150,000", "500,000", "Unlimited" },
+	2,
+	function(_, text)
+		local map = { ["50,000"] = 50000, ["150,000"] = 150000, ["500,000"] = 500000, ["Unlimited"] = math.huge }
+		Config.MaxSourceLength = map[text]
+	end,
+	"Scripts (or decompiled output) longer than this, in characters, are skipped instead of scanned. Huge decompiled modules are the main source of lag."
+)
+
+SettingsHeader("OTHER")
+local AutoScroll = true
+SettingsToggle("Auto-scroll results during scan", true, function(v) AutoScroll = v end,
+	"Keep the results panel scrolled to the newest finding while a scan is running.")
+SettingsToggle("Hide/show window with RightControl", true, function(v) Config.HotkeyEnabled = v end,
+	"Toggle this whole window's visibility with the Right Control key, without closing or stopping a scan.")
+Config.HotkeyEnabled = true
+
+--==================================================
+-- TAB SWITCHING
+--==================================================
+
+local function ShowTab(which)
+	ScanTab.Visible = which == "scan"
+	SettingsTab.Visible = which == "settings"
+	SetTabHighlight(which)
+end
+
+ScanTabButton.MouseButton1Click:Connect(function() ShowTab("scan") end)
+SettingsTabButton.MouseButton1Click:Connect(function() ShowTab("settings") end)
+ShowTab("scan")
+
+SpeedButton.MouseButton1Click:Connect(function()
+	SpeedIndex = SpeedIndex % #SPEED_PRESETS + 1
+	SpeedButton.Text = "Speed: " .. SPEED_PRESETS[SpeedIndex].Name
+end)
+
+--==================================================
+-- OUTPUT
+--==================================================
+
+local Results = {}      -- { Sev, Text } for export/copy, in print order
+local Labels = {}        -- { Label, Text } for filtering
+local CurrentFilter = ""
+
+local function RenderResult(sev, text)
+	local Label = Instance.new("TextLabel")
+	Label.Size = UDim2.new(1, -10, 0, 0)
+	Label.AutomaticSize = Enum.AutomaticSize.Y
+	Label.BackgroundColor3 = Color3.fromRGB(35, 35, 43)
+	Label.BorderSizePixel = 0
+	Label.TextColor3 = SEV_COLOR[sev] or Color3.new(1, 1, 1)
+	Label.TextSize = 11
+	Label.Font = Enum.Font.Code
+	Label.TextWrapped = true
+	Label.TextXAlignment = Enum.TextXAlignment.Left
+	Label.Text = "  " .. text
+	Label.Parent = ResultFrame
+
+	table.insert(Labels, { Instance = Label, Text = text:lower() })
+
+	if CurrentFilter ~= "" and not text:lower():find(CurrentFilter, 1, true) then
+		Label.Visible = false
+	end
+
+	return Label
+end
+
+local function ApplyFilter()
+	CurrentFilter = SearchBox.Text:lower()
+	for _, entry in ipairs(Labels) do
+		entry.Instance.Visible = CurrentFilter == "" or entry.Text:find(CurrentFilter, 1, true) ~= nil
+	end
+end
+
+SearchBox:GetPropertyChangedSignal("Text"):Connect(ApplyFilter)
+
+local function ClearResults()
+	Results = {}
+	Labels = {}
+	for _, child in ipairs(ResultFrame:GetChildren()) do
+		if child:IsA("TextLabel") then
+			child:Destroy()
+		end
+	end
+	ResultFrame.CanvasPosition = Vector2.new(0, 0)
+end
+
+local function Emit(sev, text)
+	table.insert(Results, { Sev = sev, Text = text })
+	print(text)
+	RenderResult(sev, text)
+
+	if AutoScroll and CurrentFilter == "" then
+		ResultFrame.CanvasPosition = Vector2.new(0, math.max(0, ResultFrame.AbsoluteCanvasSize.Y))
+	end
+end
+
+--==================================================
+-- SOURCE MASKING
+--==================================================
+
+local function MaskSource(src)
+	local n = #src
+	local out = table.create(n, " ")
+
+	local function blank(a, b)
+		for k = a, b do
+			out[k] = src:sub(k, k) == "\n" and "\n" or " "
+		end
+	end
+
+	local i = 1
+	while i <= n do
+		local c = src:sub(i, i)
+
+		if c == "-" and src:sub(i + 1, i + 1) == "-" then
+			local eqs = src:match("^%-%-%[(=*)%[", i + 2)
+			if eqs then
+				local _, e = src:find("]" .. eqs .. "]", i + 4 + #eqs, true)
+				e = e or n
+				blank(i, e)
+				i = e + 1
+			else
+				local e = src:find("\n", i, true) or (n + 1)
+				blank(i, e - 1)
+				i = e
+			end
+
+		elseif c == '"' or c == "'" or c == "`" then
+			local j = i + 1
+			while j <= n do
+				local d = src:sub(j, j)
+				if d == "\\" then
+					j += 2
+				elseif d == c or (d == "\n" and c ~= "`") then
+					break
+				else
+					j += 1
+				end
+			end
+			out[i] = c
+			blank(i + 1, math.min(j - 1, n))
+			if j <= n then out[j] = src:sub(j, j) end
+			i = j + 1
+
+		elseif c == "[" then
+			local eqs = src:match("^%[(=*)%[", i)
+			if eqs then
+				local _, e = src:find("]" .. eqs .. "]", i + 2 + #eqs, true)
+				e = e or n
+				blank(i, e)
+				i = e + 1
+			else
+				out[i] = c
+				i += 1
+			end
+
+		else
+			out[i] = c
+			i += 1
+		end
+	end
+
+	return table.concat(out)
+end
+
+--==================================================
+-- PATH
+--==================================================
+
+local function GetPath(instance)
+	local parts = {}
+	local current = instance
+	while current and current ~= game do
+		table.insert(parts, 1, current.Name)
+		current = current.Parent
+	end
+	return table.concat(parts, ".")
+end
+
+--==================================================
+-- DETECTION
+--==================================================
+
+local KEYWORDS = {
+	["local"] = true, ["function"] = true, ["if"] = true, ["for"] = true, ["while"] = true,
+	["repeat"] = true, ["until"] = true, ["return"] = true, ["break"] = true, ["continue"] = true,
+	["do"] = true, ["then"] = true, ["else"] = true, ["elseif"] = true, ["end"] = true,
+	["and"] = true, ["or"] = true, ["not"] = true, ["in"] = true, ["true"] = true,
+	["false"] = true, ["nil"] = true, ["type"] = true, ["export"] = true,
+}
+
+local ASSIGN_OK = { _G = true, shared = true, _VERSION = true }
+
+local BUILTIN_LIBS = {
+	string = true, table = true, math = true, os = true, task = true, coroutine = true,
+	utf8 = true, buffer = true, bit32 = true, debug = true, Instance = true, Vector3 = true,
+	Vector2 = true, CFrame = true, Color3 = true, UDim2 = true, UDim = true, Enum = true,
+}
+
+local function Detect(source)
+	local masked = MaskSource(source)
+	local lines = string.split(masked, "\n")
+	local findings = {}
+
+	local function Add(line, sev, finding, kind, name)
+		table.insert(findings, { Line = line, Sev = sev, Finding = finding, Kind = kind, Name = name })
+	end
+
+	local declared = {}
+	local function AddIdents(s)
+		for id in s:gmatch("[%a_][%w_]*") do
+			declared[id] = true
+		end
+	end
+
+	for name in masked:gmatch("%f[%w_]local%s+function%s+([%a_][%w_]*)") do
+		declared[name] = true
+	end
+	for rest in masked:gmatch("%f[%w_]local%s+([^\n]*)") do
+		local lhs = (rest:match("^[^=]*") or ""):gsub("<%a+>", ""):gsub(":%s*[^,]+", "")
+		AddIdents(lhs)
+	end
+	for params in masked:gmatch("%f[%w_]function[%s%w_%.:]*(%b())") do
+		AddIdents(params)
+	end
+	for vars in masked:gmatch("%f[%w_]for%s+([%w_,%s]-)%s+in%f[^%w_]") do
+		AddIdents(vars)
+	end
+	for v in masked:gmatch("%f[%w_]for%s+([%a_][%w_]*)%s*=") do
+		declared[v] = true
+	end
+
+	local braceDepth = 0
+
+	for i, line in ipairs(lines) do
+		local gf = line:match("^%s*function%s+([%a_][%w_]*)%s*[%(<]")
+		if gf then
+			Add(i, 3, "Global function declaration", "Function", gf)
+		end
+
+		local root, member = line:match("^%s*function%s+([%a_][%w_]*)[%.:]([%a_][%w_]*)")
+		if root then
+			if BUILTIN_LIBS[root] then
+				Add(i, 3, "Global table function (built-in library)", "Function", root .. "." .. member)
+			elseif not declared[root] and not ASSIGN_OK[root] then
+				Add(i, 2, "Global table function", "Function", root .. "." .. member)
+			end
+		end
+
+		if braceDepth == 0 then
+			local name = line:match("^%s*([%a_][%w_]*)%s*[%+%-%*/%^%%%.]*=[^=]")
+			if not name then
+				for _, kw in ipairs({ "then", "do", "else" }) do
+					name = line:match("%f[%w_]" .. kw .. "%s+([%a_][%w_]*)%s*[%+%-%*/%^%%%.]*=[^=]")
+					if name then break end
+				end
+			end
+			if name and not KEYWORDS[name] and not declared[name] and not ASSIGN_OK[name] then
+				Add(i, 3, "Global variable assignment", "Variable", name)
+			end
+		end
+
+		for _, hit in ipairs({ "_G", "shared" }) do
+			local pat = "%f[%w_]" .. hit .. "%f[^%w_]"
+			local s = line:find(pat)
+			if s then
+				local prev = s > 1 and line:sub(s - 1, s - 1) or ""
+				if prev ~= "." and prev ~= ":" then
+					Add(i, 2, "Uses " .. hit, "Reference", hit)
+				end
+			end
+		end
+
+		if line:find("%f[%w_]getgenv%s*%(") then
+			Add(i, 2, "Uses getgenv()", "Reference", "getgenv")
+		end
+		if line:find("%f[%w_]getfenv%s*%(") then
+			Add(i, 2, "Uses getfenv()", "Reference", "getfenv")
+		end
+		if line:find("%f[%w_]setfenv%s*%(") then
+			Add(i, 2, "Uses setfenv()", "Reference", "setfenv")
+		end
+
+		local opens = select(2, line:gsub("{", ""))
+		local closes = select(2, line:gsub("}", ""))
+		braceDepth = math.max(0, braceDepth + opens - closes)
+	end
+
+	table.sort(findings, function(a, b)
+		if a.Line ~= b.Line then return a.Line < b.Line end
+		return a.Sev > b.Sev
+	end)
+
+	return findings
+end
+
+--==================================================
+-- SOURCE ACCESS
+--==================================================
+
+local function ShouldIgnore(instance, path)
+	local lowerName = instance.Name:lower()
+	local lowerPath = path:lower()
+
+	for term, on in pairs(Config.IgnoreContains) do
+		if on and (lowerName:find(term, 1, true) or lowerPath:find(term, 1, true)) then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- Returns source text and how obtained, or nil and why not ("empty" | "locked" | "too_long").
+local function GetSource(instance)
+	local ok, src = pcall(function() return instance.Source end)
+
+	if ok and type(src) == "string" and src:match("%S") then
+		if #src > Config.MaxSourceLength then
+			return nil, "too_long"
+		end
+		return src, "source"
+	end
+
+	if Config.UseDecompileFallback and type(decompile) == "function" then
+		local okD, out = pcall(decompile, instance)
+		if okD and type(out) == "string" and out:match("%S") then
+			if #out > Config.MaxSourceLength then
+				return nil, "too_long"
+			end
+			return out, "decompile"
+		end
+	end
+
+	if ok and type(src) == "string" then
+		return nil, "empty"
+	end
+
+	return nil, "locked"
+end
+
+local FINDING_LABEL = { Function = "Global Function Found", Variable = "Global Function Found", Reference = "Shared Environment Found" }
+
+local function LabelFor(kind, finding)
+	if finding:find("getgenv") then
+		return "Executor Environment Found"
+	elseif finding:find("getfenv") or finding:find("setfenv") then
+		return "Environment Function Found"
+	end
+	return FINDING_LABEL[kind] or "Finding"
+end
+
+--==================================================
+-- SCAN
+--==================================================
+
+local SavedState = nil   -- set when a scan is paused, so Resume can continue it
+
+local function SetResumeEnabled(enabled)
+	ResumeButton.AutoButtonColor = enabled
+	ResumeButton.BackgroundColor3 = enabled and Color3.fromRGB(45, 45, 55) or Color3.fromRGB(35, 35, 40)
+	ResumeButton.TextColor3 = enabled and Color3.new(1, 1, 1) or Color3.fromRGB(110, 110, 115)
+end
+
+-- Phase 1: find every LocalScript/ModuleScript in the game first, before scanning any of
+-- them. This is its own pass (with its own yielding) so the scan phase works off a known
+-- list and can report real progress against it, instead of walking every instance in the
+-- game -- parts, folders, UI, everything -- while deciding what to do with each one.
+local function GatherScripts(preset)
+	Status.Text = "Finding scripts..."
+
+	local all = game:GetDescendants()
+	local scripts = {}
+	local lastYield = os.clock()
+	local sinceYield = 0
+
+	for index, instance in ipairs(all) do
+		if StopRequested then
+			break
+		end
+
+		local isLocal = Config.ScanLocalScripts and instance:IsA("LocalScript")
+		local isModule = Config.ScanModuleScripts and instance:IsA("ModuleScript")
+
+		if isLocal or isModule then
+			table.insert(scripts, instance)
+		end
+
+		sinceYield += 1
+		if sinceYield >= preset.BatchCap or os.clock() - lastYield >= preset.YieldInterval then
+			Status.Text = string.format("Finding scripts... %d/%d checked, %d found", index, #all, #scripts)
+			task.wait()
+			lastYield = os.clock()
+			sinceYield = 0
+		end
+	end
+
+	return scripts
+end
+
+-- Phase 3 (optional): enumerate the Lua garbage collector for loose functions -- closures
+-- that exist in memory but aren't reachable by walking the instance tree (hooks, leftover
+-- anti-cheat callbacks, injected code). Executor-only; no-op if getgc isn't exposed.
+local function ScanGC(preset)
+	if not Config.ScanGC or type(getgc) ~= "function" then
+		return 0
+	end
+
+	Emit(1, "---- GARBAGE COLLECTION SCAN ----")
+	Status.Text = "Scanning garbage collector..."
+
+	local ok, objects = pcall(getgc, true)
+	if not ok or type(objects) ~= "table" then
+		Emit(1, "[!] getgc() call failed or returned nothing")
+		return 0
+	end
+
+	local found = 0
+	local lastYield = os.clock()
+	local sinceYield = 0
+
+	for index, obj in ipairs(objects) do
+		if StopRequested then
+			break
+		end
+
+		if type(obj) == "function" then
+			found += 1
+
+			local src, name, line = "?", "anonymous", -1
+
+			if type(debug.info) == "function" then
+				-- Luau: debug.info(fn, "snl") -> source, name, currentline
+				local okInfo, s, n, l = pcall(debug.info, obj, "snl")
+				if okInfo then
+					src = (s and s ~= "" and s) or src
+					name = (n and n ~= "" and n) or name
+					line = l or line
+				end
+			elseif type(debug.getinfo) == "function" then
+				-- some executors expose the classic Lua 5.1-style table instead
+				local okInfo, t = pcall(debug.getinfo, obj)
+				if okInfo and type(t) == "table" then
+					src = t.source or src
+					name = t.name or name
+					line = t.currentline or line
+				end
+			end
+
+			Emit(2, "[GC] Garbage Collection Function Found")
+			Emit(2, "Name: " .. tostring(name))
+			Emit(2, "Source: " .. tostring(src))
+			Emit(2, "Line: " .. tostring(line))
+			Emit(2, "")
+		end
+
+		sinceYield += 1
+		if sinceYield >= preset.BatchCap or os.clock() - lastYield >= preset.YieldInterval then
+			Status.Text = string.format("GC scan... %d/%d objects", index, #objects)
+			task.wait()
+			lastYield = os.clock()
+			sinceYield = 0
+		end
+	end
+
+	return found
+end
+
+local function Scan(resume)
+	if Scanning then
+		return
+	end
+	Scanning = true
+	StopRequested = false
+	SetResumeEnabled(false)
+
+	local preset = SPEED_PRESETS[SpeedIndex]
+	local state
+
+	if resume and SavedState then
+		state = SavedState
+		Emit(1, "---- RESUMING at instance " .. state.startIndex .. "/" .. #state.scripts .. " ----")
+	else
+		ClearResults()
+		Emit(1, "========== GLOBAL FUNCTION SCANNER ==========")
+
+		local scripts = GatherScripts(preset)
+		Emit(1, "Found " .. #scripts .. " script(s) to scan")
+		Emit(1, "")
+
+		state = {
+			scripts = scripts,
+			startIndex = 1,
+			localCount = 0, moduleCount = 0,
+			unreadable = 0, ignored = 0, skippedLarge = 0,
+			scriptsWithFindings = 0,
+			totalFunctions = 0, totalVariables = 0, totalShared = 0,
+			gcDone = false, gcFound = 0,
+		}
+		Status.Text = "Scanning..."
+	end
+	SavedState = nil
+
+	local scripts = state.scripts
+	local lastYield = os.clock()
+	local sinceYield = 0
+	local stoppedEarly = false
+
+	for index = state.startIndex, #scripts do
+		local instance = scripts[index]
+
+		if StopRequested then
+			state.startIndex = index
+			stoppedEarly = true
+			break
+		end
+
+		local isLocal = instance:IsA("LocalScript")
+		local path = GetPath(instance)
+
+		if ShouldIgnore(instance, path) then
+			state.ignored += 1
+		else
+			local source, how = GetSource(instance)
+
+			if source then
+				if isLocal then state.localCount += 1 else state.moduleCount += 1 end
+
+				local findings = Detect(source)
+				local hasShown = false
+
+				if not Config.CollapseDuplicates then
+					for _, f in ipairs(findings) do
+						if not Config.IgnoreSeverity[f.Sev] then
+							if not hasShown then
+								state.scriptsWithFindings += 1
+								hasShown = true
+							end
+
+							if f.Kind == "Function" then state.totalFunctions += 1
+							elseif f.Kind == "Variable" then state.totalVariables += 1
+							else state.totalShared += 1 end
+
+							Emit(f.Sev, ("[%s] %s"):format(SEV_NAME[f.Sev], LabelFor(f.Kind, f.Finding)))
+							Emit(f.Sev, "Script: " .. instance.Name)
+							Emit(f.Sev, "Class: " .. instance.ClassName)
+							Emit(f.Sev, "Location: " .. path)
+							Emit(f.Sev, "Finding: " .. f.Finding)
+							Emit(f.Sev, f.Kind .. ": " .. f.Name)
+							Emit(f.Sev, "")
+						end
+					end
+				else
+					-- group by (finding text, kind, name) so the same hit repeated on many
+					-- lines (common in obfuscated/decompiled sources) becomes one block with
+					-- a count and a line list, instead of one block per line.
+					local groups, order = {}, {}
+
+					for _, f in ipairs(findings) do
+						if not Config.IgnoreSeverity[f.Sev] then
+							local key = f.Finding .. "\0" .. f.Kind .. "\0" .. f.Name
+
+							local g = groups[key]
+							if not g then
+								g = { Sev = f.Sev, Finding = f.Finding, Kind = f.Kind, Name = f.Name, Lines = {} }
+								groups[key] = g
+								table.insert(order, key)
+							end
+
+							g.Sev = math.max(g.Sev, f.Sev)
+							table.insert(g.Lines, f.Line)
+						end
+					end
+
+					for _, key in ipairs(order) do
+						local g = groups[key]
+
+						if not hasShown then
+							state.scriptsWithFindings += 1
+							hasShown = true
+						end
+
+						local count = #g.Lines
+						if g.Kind == "Function" then state.totalFunctions += count
+						elseif g.Kind == "Variable" then state.totalVariables += count
+						else state.totalShared += count end
+
+						local lineList
+						if count <= 10 then
+							lineList = table.concat(g.Lines, ", ")
+						else
+							local shown = {}
+							for i = 1, 10 do shown[i] = g.Lines[i] end
+							lineList = table.concat(shown, ", ") .. (", +" .. (count - 10) .. " more")
+						end
+
+						Emit(g.Sev, ("[%s] %s"):format(SEV_NAME[g.Sev], LabelFor(g.Kind, g.Finding)))
+						Emit(g.Sev, "Script: " .. instance.Name)
+						Emit(g.Sev, "Class: " .. instance.ClassName)
+						Emit(g.Sev, "Location: " .. path)
+						Emit(g.Sev, "Finding: " .. g.Finding)
+						Emit(g.Sev, g.Kind .. ": " .. g.Name)
+						Emit(g.Sev, "Occurrences: " .. count .. " (lines " .. lineList .. ")")
+						Emit(g.Sev, "")
+					end
+				end
+			elseif how == "too_long" then
+				state.skippedLarge += 1
+			else
+				state.unreadable += 1
+			end
+		end
+
+		sinceYield += 1
+		if sinceYield >= preset.BatchCap or os.clock() - lastYield >= preset.YieldInterval then
+			Status.Text = string.format("Scanning... %d/%d", index, #scripts)
+			task.wait()
+			lastYield = os.clock()
+			sinceYield = 0
+		end
+	end
+
+	if not stoppedEarly and not state.gcDone then
+		state.gcFound = ScanGC(preset)
+		state.gcDone = true
+		if StopRequested then
+			state.startIndex = #scripts + 1
+			stoppedEarly = true
+		end
+	end
+
+	if stoppedEarly then
+		SavedState = state
+		SetResumeEnabled(true)
+		Status.Text = string.format("Paused at %d/%d", state.startIndex, #scripts)
+		Emit(1, "[!] SCAN PAUSED -- press RESUME to continue")
+	else
+		Emit(1, "[+] SCAN COMPLETE")
+		Emit(1, "")
+		Emit(1, "========== SUMMARY ==========")
+		Emit(1, "")
+		Emit(1, "LocalScripts Scanned: " .. state.localCount)
+		Emit(1, "ModuleScripts Scanned: " .. state.moduleCount)
+		Emit(1, "Ignored (settings): " .. state.ignored)
+		Emit(1, "Skipped (too large): " .. state.skippedLarge)
+		Emit(1, "Unreadable: " .. state.unreadable)
+		Emit(1, "Scripts With Findings: " .. state.scriptsWithFindings)
+		Emit(1, "Global Functions: " .. state.totalFunctions)
+		Emit(1, "Global Variables: " .. state.totalVariables)
+		Emit(1, "Shared Environment References: " .. state.totalShared)
+		if Config.ScanGC then
+			Emit(1, "Garbage Collection Functions: " .. state.gcFound)
+		end
+
+		Status.Text = "Done | " .. (state.localCount + state.moduleCount) .. " scanned, " .. state.scriptsWithFindings .. " with findings"
+	end
+
+	Scanning = false
+end
+
+ScanButton.MouseButton1Click:Connect(function()
+	SavedState = nil
+	SetResumeEnabled(false)
+	task.spawn(Scan, false)
+end)
+
+StopButton.MouseButton1Click:Connect(function()
+	if Scanning then
+		StopRequested = true
+	end
+end)
+
+ResumeButton.MouseButton1Click:Connect(function()
+	if SavedState and not Scanning then
+		task.spawn(Scan, true)
+	end
+end)
+
+ClearButton.MouseButton1Click:Connect(function()
+	ClearResults()
+	SavedState = nil
+	SetResumeEnabled(false)
+	Status.Text = "Results cleared"
+end)
+
+SetResumeEnabled(false)
+
+--==================================================
+-- EXPORT / COPY / HOTKEY
+--==================================================
+
+local function BuildExportText()
+	local lines = table.create(#Results)
+	for _, r in ipairs(Results) do
+		table.insert(lines, r.Text)
+	end
+	return table.concat(lines, "\n")
+end
+
+ExportButton.MouseButton1Click:Connect(function()
+	if #Results == 0 then
+		Status.Text = "Nothing to export yet"
+		return
+	end
+
+	if type(writefile) ~= "function" then
+		Status.Text = "writefile() not available on this executor"
+		return
+	end
+
+	local filename = "GlobalFunctionScan_" .. os.date("%Y%m%d_%H%M%S") .. ".txt"
+	local ok, err = pcall(writefile, filename, BuildExportText())
+
+	Status.Text = ok and ("Exported to " .. filename) or ("Export failed: " .. tostring(err))
+end)
+
+CopyButton.MouseButton1Click:Connect(function()
+	if #Results == 0 then
+		Status.Text = "Nothing to copy yet"
+		return
+	end
+
+	if type(setclipboard) ~= "function" then
+		Status.Text = "setclipboard() not available on this executor"
+		return
+	end
+
+	local ok, err = pcall(setclipboard, BuildExportText())
+	Status.Text = ok and "Copied results to clipboard" or ("Copy failed: " .. tostring(err))
+end)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if Config.HotkeyEnabled and input.KeyCode == Enum.KeyCode.RightControl then
+		Main.Visible = not Main.Visible
+	end
+end)
+
+print("[Scanner] GUI loaded.")
